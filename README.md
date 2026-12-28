@@ -87,33 +87,20 @@ docker-compose ps
    ```bash
    python generate_data.py
    ```
-   *Ожидаемый результат:* `Успешно сгенерировано >1500 записей с чистыми ФИО!`
+   *Ожидаемый результат:* `Успешно сгенерировано 1500 записей.`
 
 2. Запусти ETL-пайплайн (выгрузит данные из 3 микросервисов по HTTP с пагинацией, проверит качество и заполнит звёздную схему `lms_dwh`):
    ```bash
    python etl/etl_pipeline.py
    ```
-   *Ожидаемый результат:* `Успешно загружено по REST API в DWH: 200 метрик обучения и ... оплат.`
-
-*(Примечание: при оформлении новой заявки на пробное занятие через веб-портал `http://localhost:8080` данные записываются в операционные микросервисы. Чтобы они отобразились на аналитических дашбордах, необходимо повторно запустить `python etl/etl_pipeline.py` и обновить страницу в Grafana).*
+   *Ожидаемый результат:* `Успешно загружено по REST API в DWH: ... метрик обучения и ... оплат.`
 
 ---
 
 ### Шаг 4. Настройка Grafana и импорт дашбордов
 1. Открой Grafana в браузере: **`http://localhost:3000`**
-2. Введи логин и пароль:
-   * **Username:** `admin`
-   * **Password:** `admin_password`
-3. **Подключи источник данных PostgreSQL**:
-   * В левом меню перейди в **Connections → Data sources → Add data source → PostgreSQL**.
-   * Заполни поля:
-     * **Name:** `PostgreSQL`
-     * **Host URL:** `postgres:5432` *(именно `postgres`, так как связь идёт внутри сети Docker)*
-     * **Database name:** `online_school`
-     * **Username:** `grafana_reader` *(ограниченная роль с правами только SELECT и политикой RLS)*
-     * **Password:** `reader_pass`
-     * **TLS/SSL Mode:** `disable`
-   * Нажми **Save & test** (должна появиться зелёная плашка `Database Connection OK`).
+2. Введи логин и пароль.
+3. **Подключи источник данных PostgreSQL**.
 4. **Импортируй готовые дашборды**:
    * В левом меню перейди в **Dashboards → кнопка New (справа) → Import**.
    * Нажми **Upload dashboard JSON file** и выбери первый файл из папки `grafana/dashboards/`.
@@ -134,7 +121,6 @@ docker-compose ps
    ```bash
    python etl/etl_pipeline.py
    ```
-   *В консоли отобразятся 3 попытки повторного подключения (`Retry`) и переход предохранителя в состояние `OPEN`.*
 3. Верни сервис в работу:
    ```bash
    docker-compose start courses-service

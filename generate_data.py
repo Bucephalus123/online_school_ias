@@ -1,15 +1,19 @@
+import os
 import random
 from datetime import datetime, timedelta
 import psycopg2
 from faker import Faker
 from jsonschema import validate
+from dotenv import load_dotenv
+
+load_dotenv()  # Подгружает переменные из файла .env в корне проекта
 
 fake = Faker('ru_RU')
 
 DB_CONFIG = {
-    "dbname": "online_school",
-    "user": "admin",
-    "password": "admin_password",
+    "dbname": os.getenv("POSTGRES_DB"),
+    "user": os.getenv("POSTGRES_USER"),
+    "password": os.getenv("POSTGRES_PASSWORD"),
     "host": "localhost",
     "port": "5432"
 }
@@ -126,18 +130,26 @@ def main():
     # 6. Занятия (svc_courses) и посещаемость (svc_learning)
     for gr_id, _, _ in groups:
         for l_num in range(1, 6):
-            l_date = datetime.now() - timedelta(days=random.randint(1, 60))
+            if l_num <= 3:
+                # Прошедшие занятия (для расчёта посещаемости)
+                l_date = datetime.now() - timedelta(days=(4 - l_num) * 7)
+            else:
+                # Предстоящие занятия (для расписания в личном кабинете)
+                l_date = datetime.now() + timedelta(days=(l_num - 3) * 4)
+            l_date = l_date.replace(hour=random.choice([17, 18]), minute=0, second=0, microsecond=0)
+
             cur.execute(
                 "INSERT INTO svc_courses.lessons (group_id, topic, lesson_date) VALUES (%s, %s, %s) RETURNING lesson_id;",
                 (gr_id, f"Тема {l_num}. Разбор задач", l_date)
             )
             lesson_id = cur.fetchone()[0]
-            group_students = [e[1] for e in enrollments if e[2] == gr_id]
-            for st_id in set(group_students):
-                cur.execute(
-                    "INSERT INTO svc_learning.attendance (lesson_id, student_id, is_present) VALUES (%s, %s, %s);",
-                    (lesson_id, st_id, random.choices([True, False], [0.80, 0.20])[0])
-                )
+            if l_num <= 3:
+                group_students = [e[1] for e in enrollments if e[2] == gr_id]
+                for st_id in set(group_students):
+                    cur.execute(
+                        "INSERT INTO svc_learning.attendance (lesson_id, student_id, is_present) VALUES (%s, %s, %s);",
+                        (lesson_id, st_id, random.choices([True, False], [0.80, 0.20])[0])
+                    )
 
     # 7. Домашние задания и сданные работы (svc_learning)
     assignments = []

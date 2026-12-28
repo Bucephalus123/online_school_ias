@@ -1,15 +1,28 @@
 import time
+import logging
 import httpx
 import pandas as pd
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 from sqlalchemy import create_engine, text
+import os
+from dotenv import load_dotenv
 
-ENGINE = create_engine("postgresql+psycopg2://admin:admin_password@localhost:5432/online_school")
-HEADERS = {"X-API-Key": "super-secret-ias-key-2026"}
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+logger = logging.getLogger("ETL")
+
+load_dotenv()  # Подгружает переменные из файла .env в корне проекта
+
+DB_USER = os.getenv("POSTGRES_USER")
+DB_PASS = os.getenv("POSTGRES_PASSWORD")
+DB_NAME = os.getenv("POSTGRES_DB")
+API_KEY = os.getenv("API_SECRET_KEY")
+
+ENGINE = create_engine(f"postgresql+psycopg2://{DB_USER}:{DB_PASS}@localhost:5432/{DB_NAME}")
+HEADERS = {"X-API-Key": API_KEY}
 
 # 1. СОБСТВЕННАЯ РЕАЛИЗАЦИЯ CIRCUIT BREAKER
 class SimpleCircuitBreaker:
-    def __init__(self, failure_threshold=3, recovery_timeout=30):
+    def __init__(self, failure_threshold=2, recovery_timeout=30):
         self.failure_threshold = failure_threshold
         self.recovery_timeout = recovery_timeout
         self.failures = 0
@@ -20,8 +33,9 @@ class SimpleCircuitBreaker:
         if self.state == "OPEN":
             if time.time() - self.opened_at > self.recovery_timeout:
                 self.state = "HALF-OPEN"
+                print("🔄 CircuitBreaker перешёл в состояние HALF-OPEN (пробный запрос)...")
             else:
-                raise RuntimeError("CircuitBreaker OPEN: сервис временно заблокирован.")
+                raise RuntimeError("⛔ CircuitBreaker OPEN: запрос заблокирован предохранителем")
         try:
             result = func(*args, **kwargs)
             self.failures = 0
@@ -29,20 +43,33 @@ class SimpleCircuitBreaker:
             return result
         except Exception as e:
             self.failures += 1
-            if self.failures >= self.failure_threshold:
+            print(f"⚠️ Сбой вызова API ({self.failures}/{self.failure_threshold}): {type(e).__name__}")
+            if self.failures >= self.failure_threshold and self.state != "OPEN":
                 self.state = "OPEN"
                 self.opened_at = time.time()
-                print(f"CircuitBreaker перешёл в состояние OPEN после {self.failures} ошибок.")
+                print(f"🚨 CircuitBreaker перешёл в состояние OPEN после {self.failures} неудачных запросов!")
             raise e
 
-cb = SimpleCircuitBreaker()
 
-# 2. HTTP-ЗАПРОС С RETRY (TENACITY) И ПАГИНАЦИЕЙ
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=1, max=4), reraise=True)
+cb = SimpleCircuitBreaker(failure_threshold=2, recovery_timeout=30)
+
+
+# 2. HTTP-ЗАПРОС С RETRY (TENACITY) И ЛОГИРОВАНИЕМ ПОПЫТОК
+def log_retry_attempt(retry_state):
+    print(f"   ↻ Retry: попытка #{retry_state.attempt_number} не удалась, повтор через {retry_state.next_action.sleep:.1f} сек...")
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=1, max=3),
+    before_sleep=log_retry_attempt,
+    reraise=True
+)
 def fetch_page(client: httpx.Client, url: str, page: int, limit: int):
-    resp = client.get(url, headers=HEADERS, params={"page": page, "limit": limit}, timeout=5.0)
+    resp = client.get(url, headers=HEADERS, params={"page": page, "limit": limit}, timeout=3.0)
     resp.raise_for_status()
     return resp.json()["items"]
+
 
 def fetch_all_paginated(base_url: str, limit: int = 100) -> pd.DataFrame:
     all_items = []
@@ -58,19 +85,36 @@ def fetch_all_paginated(base_url: str, limit: int = 100) -> pd.DataFrame:
             page += 1
     return pd.DataFrame(all_items)
 
-def run_etl():
-    print("Запуск ETL-пайплайна (Hub-and-Spoke по REST API)")
 
-    # EXTRACT из 3 микросервисов с пагинацией
-    users = fetch_all_paginated("http://localhost:8001/api/v1/users")
-    payments = fetch_all_paginated("http://localhost:8001/api/v1/payments")
-    courses = fetch_all_paginated("http://localhost:8002/api/v1/courses")
-    groups = fetch_all_paginated("http://localhost:8002/api/v1/study-groups")
-    lessons = fetch_all_paginated("http://localhost:8002/api/v1/lessons")
-    enrollments = fetch_all_paginated("http://localhost:8003/api/v1/enrollments")
-    attendance = fetch_all_paginated("http://localhost:8003/api/v1/attendance")
-    assignments = fetch_all_paginated("http://localhost:8003/api/v1/assignments")
-    submissions = fetch_all_paginated("http://localhost:8003/api/v1/submissions")
+def safe_extract(url: str) -> pd.DataFrame | None:
+    try:
+        return fetch_all_paginated(url)
+    except Exception as e:
+        print(f"❌ Источник недоступен ({url}): {e}")
+        return None
+
+
+def run_etl():
+    print("🚀 Запуск ETL-пайплайна (Hub-and-Spoke по REST API)...")
+
+    # EXTRACT из 3 микросервисов с пагинацией и защитой от сбоев
+    users = safe_extract("http://localhost:8001/api/v1/users")
+    payments = safe_extract("http://localhost:8001/api/v1/payments")
+
+    courses = safe_extract("http://localhost:8002/api/v1/courses")
+    groups = safe_extract("http://localhost:8002/api/v1/study-groups")
+    lessons = safe_extract("http://localhost:8002/api/v1/lessons")
+
+    enrollments = safe_extract("http://localhost:8003/api/v1/enrollments")
+    attendance = safe_extract("http://localhost:8003/api/v1/attendance")
+    assignments = safe_extract("http://localhost:8003/api/v1/assignments")
+    submissions = safe_extract("http://localhost:8003/api/v1/submissions")
+
+    # Проверяем, что все критические источники ответили
+    sources = [users, payments, courses, groups, lessons, enrollments, attendance, assignments, submissions]
+    if any(df is None for df in sources):
+        print("\n🛡️ Загрузка в DWH безопасно остановлена (Fail-Safe): не все микросервисы доступны, текущая витрина сохранена без повреждений.")
+        return
 
     payments = payments[payments['payment_status'] == 'paid']
     submissions = submissions[submissions['status'] == 'graded']
@@ -79,7 +123,7 @@ def run_etl():
     assert len(users) > 0 and len(enrollments) > 0, "Ошибка Volume: пустые ответы API!"
     assert users['user_id'].isnull().sum() == 0, "Ошибка Schema: NULL в user_id!"
     assert (submissions['score'].between(0, 100)).all(), "Ошибка Distribution: баллы вне [0..100]!"
-    print("Data Observability (Volume, Schema, Distribution, Freshness, Lineage): проверка пройдена")
+    print("✅ Data Observability (Volume, Schema, Distribution, Freshness, Lineage): ПРОВЕРКА ПРОЙДЕНА")
 
     # TRANSFORM
     dim_users = users[['user_id', 'full_name', 'role_name', 'is_active']]
@@ -132,7 +176,8 @@ def run_etl():
         fact_learn.to_sql('fact_learning_metrics', conn, schema='lms_dwh', if_exists='append', index=False)
         fact_pay.to_sql('fact_payments', conn, schema='lms_dwh', if_exists='append', index=False)
 
-    print(f"Успешно загружено по REST API в DWH: {len(fact_learn)} метрик обучения и {len(fact_pay)} оплат.")
+    print(f"✅ Успешно загружено по REST API в DWH: {len(fact_learn)} метрик обучения и {len(fact_pay)} оплат.")
+
 
 if __name__ == "__main__":
     run_etl()

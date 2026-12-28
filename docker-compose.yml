@@ -55,6 +55,16 @@ services:
       - postgres
     networks:
       - ias_internal_net
+  
+  lms-frontend:
+    image: nginx:alpine
+    container_name: lms_frontend
+    ports:
+      - "8080:80"
+    volumes:
+      - ./frontend:/usr/share/nginx/html:ro
+    networks:
+      - ias_internal_net 
 
 networks:
   ias_internal_net:
